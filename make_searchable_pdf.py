@@ -28,6 +28,9 @@ DEFAULT_FONT_CANDIDATES = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 )
 FONT_NAME = "KoreanOCRFont"
+# 블록 안 글줄 찾기(행 투영). Surya 2 는 블록 bbox 만 주므로 줄 위치는 이미지에서 읽는다.
+LINE_INK_FRACTION = 0.002   # 행의 잉크 비율이 이보다 크면 글줄의 일부
+MIN_LINE_HEIGHT_PX = 3      # 이보다 얇은 띠는 먼지·밑줄로 보고 버린다
 
 
 def parse_args() -> argparse.Namespace:
@@ -179,6 +182,93 @@ def create_background(images: list[Path], dpi: int, output_path: Path) -> list[t
     return sizes
 
 
+def detect_lines(page_image: Image.Image, bbox: list[float]) -> list[tuple[int, int, int, int]]:
+    """블록 안의 글줄을 (top, bottom, left, right) 픽셀로 돌려준다.
+
+    행마다 잉크 비율을 재서 글줄 띠를 자른다. 글줄을 못 찾으면 빈 목록 —
+    호출자가 블록 단위로 되돌아간다.
+    """
+    x0, y0 = max(0, int(bbox[0])), max(0, int(bbox[1]))
+    x1, y1 = min(page_image.width, int(round(bbox[2]))), min(page_image.height, int(round(bbox[3])))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return []
+    gray = page_image.crop((x0, y0, x1, y1)).convert("L")
+    low, high = gray.getextrema()
+    if high - low < 64:
+        return []
+    threshold = low + (high - low) * 0.5
+    ink = gray.point(lambda value: 255 if value < threshold else 0)
+    # BOX 축소 = 행 평균. 순수 파이썬 루프 없이 C 에서 투영한다.
+    rows = ink.resize((1, ink.height), Image.BOX).getdata()
+    bands: list[tuple[int, int]] = []
+    start = None
+    for y, value in enumerate(rows):
+        on = value / 255.0 >= LINE_INK_FRACTION
+        if on and start is None:
+            start = y
+        elif not on and start is not None:
+            bands.append((start, y))
+            start = None
+    if start is not None:
+        bands.append((start, ink.height))
+    if not bands:
+        return []
+    median_height = sorted(b - a for a, b in bands)[len(bands) // 2]
+    lines: list[tuple[int, int, int, int]] = []
+    for top, bottom in bands:
+        if bottom - top < max(MIN_LINE_HEIGHT_PX, median_height * 0.4):
+            continue
+        columns = ink.crop((0, top, ink.width, bottom)).resize((ink.width, 1), Image.BOX).getdata()
+        inked = [x for x, value in enumerate(columns) if value > 0]
+        if not inked:
+            continue
+        lines.append((y0 + top, y0 + bottom, x0 + inked[0], x0 + inked[-1] + 1))
+    return lines
+
+
+def split_across_lines(text: str, widths: list[float], font_size: float) -> list[str]:
+    """글줄 너비에 비례해 낱말을 줄에 나눠 담는다. 띄어쓰기가 드물면 글자 단위."""
+    if len(widths) <= 1:
+        return [text]
+    units, joiner = text.split(" "), " "
+    if len(units) < len(widths) * 2:
+        units, joiner = list(text), ""
+    measure = lambda fragment: pdfmetrics.stringWidth(fragment, FONT_NAME, font_size)
+    total_width = sum(widths) or 1.0
+    full = measure(joiner.join(units)) or 1.0
+    lines: list[str] = []
+    cursor, consumed, cumulative = 0, 0.0, 0.0
+    for index, width in enumerate(widths):
+        cumulative += width
+        budget = full * cumulative / total_width
+        last = index == len(widths) - 1
+        taken: list[str] = []
+        while cursor < len(units):
+            candidate = joiner.join(taken + [units[cursor]])
+            if taken and not last and consumed + measure(candidate) > budget:
+                break
+            taken.append(units[cursor])
+            cursor += 1
+        line = joiner.join(taken)
+        consumed += measure(line + joiner)
+        lines.append(line)
+    return lines
+
+
+def draw_invisible(pdf: canvas.Canvas, text: str, left: float, baseline: float,
+                   font_size: float, max_width: float, allow_stretch: bool) -> None:
+    natural_width = max(0.1, pdfmetrics.stringWidth(text, FONT_NAME, font_size))
+    ceiling = 400.0 if allow_stretch else 100.0
+    horizontal_scale = min(ceiling, max(1.0, max_width / natural_width * 100.0))
+    text_object = pdf.beginText()
+    text_object.setTextOrigin(left, baseline)
+    text_object.setFont(FONT_NAME, font_size)
+    text_object.setHorizScale(horizontal_scale)
+    text_object.setTextRenderMode(3)
+    text_object.textLine(text)
+    pdf.drawText(text_object)
+
+
 def create_overlay(
     data: dict,
     images: list[Path],
@@ -199,31 +289,43 @@ def create_overlay(
         pdf.setPageSize((page_width, page_height))
         page_result = data.get(image_path.stem, [{}])[0]
 
-        for block in page_result.get("blocks", []):
-            if block.get("skipped") or block.get("error") or not block.get("html"):
-                continue
-            text = plain_text(block["html"])
-            if not text:
-                continue
-            hangul += len(re.findall(r"[가-힣]", text))
-            latin += len(re.findall(r"[A-Za-z]", text))
+        with Image.open(image_path) as page_image:
+            for block in page_result.get("blocks", []):
+                if block.get("skipped") or block.get("error") or not block.get("html"):
+                    continue
+                text = plain_text(block["html"])
+                if not text:
+                    continue
+                hangul += len(re.findall(r"[가-힣]", text))
+                latin += len(re.findall(r"[A-Za-z]", text))
 
-            x0, y0, x1, y1 = block["bbox"]
-            left = x0 * pixel_to_point
-            top = page_height - y0 * pixel_to_point
-            max_width = max(1.0, (x1 - x0) * pixel_to_point)
-            block_height = max(1.0, (y1 - y0) * pixel_to_point)
-            font_size = min(6.5, max(3.5, block_height * 0.55))
-            natural_width = max(0.1, pdfmetrics.stringWidth(text, FONT_NAME, font_size))
-            horizontal_scale = min(100.0, max(1.0, max_width / natural_width * 100.0))
+                x0, y0, x1, y1 = block["bbox"]
+                lines = detect_lines(page_image, block["bbox"])
+                if lines:
+                    # 글줄마다 실제 글자 위에 얹는다. 그래야 선택·검색 강조가 본문과 겹친다.
+                    heights = [(bottom - top) * pixel_to_point for top, bottom, _, _ in lines]
+                    font_size = max(3.0, sorted(heights)[len(heights) // 2])
+                    pieces = split_across_lines(
+                        text, [right - left for _, _, left, right in lines], font_size
+                    )
+                    for (top, bottom, left, right), piece in zip(lines, pieces):
+                        if not piece:
+                            continue
+                        line_size = max(3.0, (bottom - top) * pixel_to_point)
+                        baseline = page_height - bottom * pixel_to_point + line_size * 0.15
+                        draw_invisible(
+                            pdf, piece, left * pixel_to_point, baseline, line_size,
+                            (right - left) * pixel_to_point, allow_stretch=True,
+                        )
+                    continue
 
-            text_object = pdf.beginText()
-            text_object.setTextOrigin(left, top - font_size)
-            text_object.setFont(FONT_NAME, font_size)
-            text_object.setHorizScale(horizontal_scale)
-            text_object.setTextRenderMode(3)
-            text_object.textLine(text)
-            pdf.drawText(text_object)
+                # 글줄을 못 찾은 블록(표·그림 설명 등)은 예전처럼 블록 위에 한 줄로 둔다.
+                left = x0 * pixel_to_point
+                top = page_height - y0 * pixel_to_point
+                max_width = max(1.0, (x1 - x0) * pixel_to_point)
+                block_height = max(1.0, (y1 - y0) * pixel_to_point)
+                font_size = min(6.5, max(3.5, block_height * 0.55))
+                draw_invisible(pdf, text, left, top - font_size, font_size, max_width, allow_stretch=False)
         pdf.showPage()
     pdf.save()
     return hangul, latin
