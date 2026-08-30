@@ -55,6 +55,9 @@ KEY_CODES = {"Left": 123, "Right": 124, "Escape": 53}
 CLOSE_BUTTON = re.compile(
     r"role=AXButton[^\n]*(?:name=닫기|description=닫기)", re.IGNORECASE
 )
+READER_FORMAT = re.compile(
+    r"role=AXWebArea[^\n]*\bdescription\s*=\s*(epub|pdf)\b", re.IGNORECASE
+)
 State = tuple[int, int, str]
 
 
@@ -76,6 +79,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--raw-format", choices=("jpg", "png"), default="jpg")
     parser.add_argument("--native-script", type=Path)
     parser.add_argument("--status-file", type=Path)
+    parser.add_argument(
+        "--reader-format",
+        choices=("auto", "pdf", "epub"),
+        default="auto",
+        help="Reader source format; auto detects the AXWebArea description once at startup.",
+    )
     parser.add_argument("--retry-seconds", type=float, default=0.02)
     parser.add_argument("--max-refreshes", type=int, default=80)
     parser.add_argument("--reader-ready-seconds", type=float, default=8.0)
@@ -96,8 +105,8 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=3,
         help=(
-            "Consecutive identical frames required before a changed page is accepted; "
-            "3 rejects Millie's page-turn blur without a fixed delay."
+            "Consecutive identical frames required for PDF books before a changed page "
+            "is accepted; EPUB books keep the immediate capture path."
         ),
     )
     parser.add_argument("--workers", type=int, default=min(4, max(2, os.cpu_count() or 2)))
@@ -356,12 +365,25 @@ def focus_reader(args: argparse.Namespace) -> None:
     # Millie's reader occasionally treats a center click as an exit/navigation action.
 
 
+def reader_format_from_tree(tree: str) -> str | None:
+    match = READER_FORMAT.search(tree)
+    return match.group(1).lower() if match else None
+
+
 def close_table_of_contents(args: argparse.Namespace) -> None:
     focus_reader(args)
     # This is the only normal-path full accessibility tree scan. Per-page state
     # reads use the counter-only native action for maximum capture throughput.
     result = run_native(args, "tree")
     tree = result.get("snapshot", {}).get("treeText", "")
+    if args.reader_format == "auto":
+        detected_format = reader_format_from_tree(tree)
+        args.reader_format = detected_format or "pdf"
+        detection = "accessibility" if detected_format else "safe-fallback"
+        print(
+            f"reader_format={args.reader_format} detection={detection}",
+            flush=True,
+        )
     if "목차" not in tree or not CLOSE_BUTTON.search(tree):
         return
     closed = run_native(args, "close")
@@ -516,7 +538,10 @@ def capture_distinct_raw(
 ) -> str | None:
     last_hash = None
     redeliveries = 0
-    required_confirmations = max(1, args.render_confirmations)
+    pdf_render_stability = args.reader_format == "pdf"
+    required_confirmations = (
+        max(1, args.render_confirmations) if pdf_render_stability else 1
+    )
     candidate_hash = None
     candidate_confirmations = 0
     identical_counter_confirmed = False
@@ -524,7 +549,11 @@ def capture_distinct_raw(
     # A page that is byte-identical to the previous one is possible for blank or
     # divider pages.  Wait longer before accepting that exceptional case because
     # Millie's accessibility counter can move ahead of the rendered page.
-    identical_required = max(6, required_confirmations * 3)
+    identical_required = (
+        max(6, required_confirmations * 3)
+        if pdf_render_stability
+        else max(1, args.render_confirmations)
+    )
     for attempt in range(args.max_refreshes):
         observed_state = capture_raw(args, raw_path)
         if observed_state is not None:
@@ -550,8 +579,9 @@ def capture_distinct_raw(
                 candidate_confirmations = 1
             if candidate_confirmations >= required_confirmations:
                 return last_hash
-            # Sample across display refreshes. A page-turn blur changes between
-            # samples, while the fully painted page repeats and is accepted at once.
+            # PDF page-turn blur changes between samples, while the fully painted
+            # page repeats and is accepted at once. EPUB requires one sample and
+            # returns above, preserving the original maximum-speed path.
             time.sleep(args.retry_seconds)
             continue
 
@@ -761,9 +791,15 @@ def main() -> None:
         if args.counter_audit_interval > 0
         else "adaptive-anomaly-checks"
     )
+    render_policy = (
+        f"stable-{max(1, args.render_confirmations)}-frames"
+        if args.reader_format == "pdf"
+        else "immediate-change"
+    )
     print(
         f"app_pid={args.app_pid} core_graphics_window={args.cg_window_id} "
-        f"capture_backend=core-graphics-fast accessibility={audit_mode}",
+        f"capture_backend=core-graphics-fast accessibility={audit_mode} "
+        f"reader_format={args.reader_format} render_policy={render_policy}",
         flush=True,
     )
     current, total, title = state
@@ -831,6 +867,8 @@ def main() -> None:
         "total_pages": known_total,
         "target_size": [args.target_width, args.target_height],
         "capture_mode": "core-graphics-verified-burst",
+        "reader_format": args.reader_format,
+        "render_policy": render_policy,
         "counter_audit_interval": max(0, args.counter_audit_interval),
         "status_interval": max(0.05, args.status_interval),
         "pages": [],

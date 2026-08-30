@@ -19,6 +19,7 @@ def arguments(**overrides):
         "max_refreshes": 80,
         "render_confirmations": 3,
         "retry_seconds": 0.02,
+        "reader_format": "pdf",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -59,6 +60,32 @@ class RenderStabilityTests(unittest.TestCase):
 
         self.assertEqual(result, "first")
         sleep.assert_not_called()
+
+    def test_epub_accepts_the_first_changed_frame_at_original_speed(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            capture, "capture_raw", return_value=None
+        ) as capture_raw, patch.object(
+            capture, "image_hash", return_value="first-change"
+        ), patch.object(capture.time, "sleep") as sleep:
+            result = capture.capture_distinct_raw(
+                arguments(reader_format="epub"),
+                Path(temporary) / "page.jpg",
+                expected_page=2,
+                expected_total=20,
+                previous_raw_hash="previous",
+            )
+
+        self.assertEqual(result, "first-change")
+        self.assertEqual(capture_raw.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_reader_format_is_detected_from_web_area_description(self):
+        epub_tree = "role=AXWebArea name= description=epub value="
+        pdf_tree = "role=AXWebArea name= description=PDF value="
+
+        self.assertEqual(capture.reader_format_from_tree(epub_tree), "epub")
+        self.assertEqual(capture.reader_format_from_tree(pdf_tree), "pdf")
+        self.assertIsNone(capture.reader_format_from_tree("role=AXWebArea description=book"))
 
     def test_identical_page_requires_extended_confirmation(self):
         required_captures = 10
