@@ -91,7 +91,15 @@ def parse_args() -> argparse.Namespace:
         default=0.8,
         help="Minimum seconds between dashboard status writes.",
     )
-    parser.add_argument("--render-confirmations", type=int, default=3)
+    parser.add_argument(
+        "--render-confirmations",
+        type=int,
+        default=3,
+        help=(
+            "Consecutive identical frames required before a changed page is accepted; "
+            "3 rejects Millie's page-turn blur without a fixed delay."
+        ),
+    )
     parser.add_argument("--workers", type=int, default=min(4, max(2, os.cpu_count() or 2)))
     return parser.parse_args()
 
@@ -508,6 +516,15 @@ def capture_distinct_raw(
 ) -> str | None:
     last_hash = None
     redeliveries = 0
+    required_confirmations = max(1, args.render_confirmations)
+    candidate_hash = None
+    candidate_confirmations = 0
+    identical_counter_confirmed = False
+    identical_confirmations = 0
+    # A page that is byte-identical to the previous one is possible for blank or
+    # divider pages.  Wait longer before accepting that exceptional case because
+    # Millie's accessibility counter can move ahead of the rendered page.
+    identical_required = max(6, required_confirmations * 3)
     for attempt in range(args.max_refreshes):
         observed_state = capture_raw(args, raw_path)
         if observed_state is not None:
@@ -520,8 +537,37 @@ def capture_distinct_raw(
                     f"expected {expected_page}/{expected_total or '?'}"
                 )
         last_hash = image_hash(raw_path)
-        if previous_raw_hash is None or last_hash != previous_raw_hash:
+        if previous_raw_hash is None:
             return last_hash
+
+        if last_hash != previous_raw_hash:
+            identical_counter_confirmed = False
+            identical_confirmations = 0
+            if last_hash == candidate_hash:
+                candidate_confirmations += 1
+            else:
+                candidate_hash = last_hash
+                candidate_confirmations = 1
+            if candidate_confirmations >= required_confirmations:
+                return last_hash
+            # Sample across display refreshes. A page-turn blur changes between
+            # samples, while the fully painted page repeats and is accepted at once.
+            time.sleep(args.retry_seconds)
+            continue
+
+        candidate_hash = None
+        candidate_confirmations = 0
+        if identical_counter_confirmed:
+            identical_confirmations += 1
+            if identical_confirmations >= identical_required:
+                print(
+                    f"identical_page_confirmed={expected_page} "
+                    f"stable_frames={identical_confirmations}",
+                    flush=True,
+                )
+                return last_hash
+            time.sleep(args.retry_seconds)
+            continue
 
         if attempt < 1:
             time.sleep(args.retry_seconds)
@@ -542,20 +588,13 @@ def capture_distinct_raw(
         if current == expected_page and (
             expected_total is None or total == expected_total
         ):
-            # The counter moved but Millie may still be painting the page. Give
-            # it a few short capture cycles, then accept a genuinely identical
-            # blank/divider page instead of waiting for a change that cannot occur.
-            for _ in range(max(1, args.render_confirmations)):
-                time.sleep(args.retry_seconds)
-                capture_raw(args, raw_path)
-                last_hash = image_hash(raw_path)
-                if last_hash != previous_raw_hash:
-                    return last_hash
-            print(
-                f"identical_page_confirmed={expected_page} counter={current}/{total or '?'}",
-                flush=True,
-            )
-            return last_hash
+            # The counter can lead Millie's paint. Keep sampling instead of saving
+            # the previous page; only a long identical run may represent a real
+            # blank/divider page.
+            identical_counter_confirmed = True
+            identical_confirmations = 1
+            time.sleep(args.retry_seconds)
+            continue
 
         if current == previous_page:
             if redeliveries >= 1:
@@ -578,8 +617,8 @@ def capture_distinct_raw(
             f"expected {expected_page}/{expected_total or '?'}"
         )
     raise RuntimeError(
-        f"Page {expected_page} remained identical to the previous page after "
-        f"{args.max_refreshes} refreshes (hash={last_hash})"
+        f"Page {expected_page} did not reach a stable rendered frame after "
+        f"{args.max_refreshes} refreshes (last_hash={last_hash})"
     )
 
 
