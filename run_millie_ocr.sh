@@ -369,6 +369,7 @@ PDF_PATH="$RUN_DIR/${SAFE_TITLE}_Surya2_OCR.pdf"
 IMAGE_PDF_PATH="$RUN_DIR/${SAFE_TITLE}_Images.pdf"
 MARKDOWN_PATH="$RUN_DIR/${SAFE_TITLE}_extracted.md"
 EPUB_PATH="$RUN_DIR/${SAFE_TITLE}_extracted.epub"
+EPUB_LAYOUT_PATH="$RUN_DIR/${SAFE_TITLE}_epub_layout.json"
 EPUB_ASSETS_DIR="$RUN_DIR/epub-assets"
 VALIDATION_DIR="$RUN_DIR/validation"
 
@@ -557,12 +558,13 @@ else
       --images-dir "$IMAGE_DIR" \
       --results-json "$RESULTS_DIR/$(/usr/bin/basename "$IMAGE_DIR")/results.json" \
       --assets-dir "$EPUB_ASSETS_DIR" \
+      --layout-json "$EPUB_LAYOUT_PATH" \
       --status-file "$STATUS_FILE"
     if [[ ! -s "$EPUB_PATH" ]]; then
       printf 'EPUB was not created: %s\n' "$EPUB_PATH" >&2
       exit 10
     fi
-    status_update --phase epub --message "페이지 번호 없이 이어지는 본문에 표지와 내부 이미지를 병합했습니다." --phase-progress 1
+    status_update --phase epub --message "원본의 박스·들여쓰기·목록·표를 구조화한 EPUB을 완성했습니다." --phase-progress 1
   fi
 
   HANGUL_COUNT="$("$RUNTIME_PYTHON" -c 'import re,sys,pathlib; print(len(re.findall(r"[가-힣]", pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore"))))' "$EXTRACTED_TEXT")"

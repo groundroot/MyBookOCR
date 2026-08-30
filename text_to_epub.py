@@ -11,11 +11,14 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 from PIL import Image, ImageChops
 
+from epub_layout import build_layout_document, page_layout_map, write_layout_json
 from status_store import update_status
 
 
@@ -45,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--images-dir", type=Path)
     parser.add_argument("--results-json", type=Path)
     parser.add_argument("--assets-dir", type=Path)
+    parser.add_argument("--layout-json", type=Path)
     parser.add_argument("--status-file", type=Path)
     return parser.parse_args()
 
@@ -73,6 +77,103 @@ def plain_text(fragment: str) -> str:
     fragment = re.sub(r"<[^>]+>", "", fragment)
     lines = [re.sub(r"\s+", " ", html.unescape(line)).strip() for line in fragment.splitlines()]
     return " ".join(line for line in lines if line).strip()
+
+
+class XhtmlSanitizer(HTMLParser):
+    """Keep useful OCR structure while emitting XML-safe EPUB XHTML."""
+
+    allowed_tags = {
+        "p", "div", "span", "b", "strong", "i", "em", "u", "s", "sup", "sub",
+        "ul", "ol", "li", "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+        "br", "hr", "math", "mrow", "mi", "mn", "mo", "mfrac", "msup", "msub",
+        "msubsup", "msqrt", "mroot", "mtext",
+    }
+    void_tags = {"br", "hr"}
+    allowed_attributes = {"colspan", "rowspan", "scope", "start", "display"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.output: list[str] = []
+        self.stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag not in self.allowed_tags:
+            return
+        kept = []
+        if tag == "math":
+            kept.append('xmlns="http://www.w3.org/1998/Math/MathML"')
+        for name, value in attrs:
+            if name.lower() in self.allowed_attributes and value is not None:
+                kept.append(f'{name.lower()}="{html.escape(value, quote=True)}"')
+        attributes = (" " + " ".join(kept)) if kept else ""
+        if tag in self.void_tags:
+            self.output.append(f"<{tag}{attributes}/>")
+        else:
+            self.output.append(f"<{tag}{attributes}>")
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if self.stack and self.stack[-1] == tag.lower():
+            self.stack.pop()
+            self.output.append(f"</{tag.lower()}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag not in self.stack:
+            return
+        while self.stack:
+            opened = self.stack.pop()
+            self.output.append(f"</{opened}>")
+            if opened == tag:
+                break
+
+    def handle_data(self, data: str) -> None:
+        self.output.append(html.escape(data))
+
+    def result(self) -> str:
+        while self.stack:
+            self.output.append(f"</{self.stack.pop()}>")
+        return "".join(self.output).strip()
+
+
+def sanitize_source_html(fragment: str) -> str:
+    sanitizer = XhtmlSanitizer()
+    sanitizer.feed(fragment)
+    sanitizer.close()
+    return sanitizer.result()
+
+
+def paragraph_inner(source_html: str, fallback: str) -> str:
+    sanitized = sanitize_source_html(source_html)
+    match = re.fullmatch(r"<p>(.*)</p>", sanitized, flags=re.DOTALL)
+    return match.group(1) if match else html.escape(fallback)
+
+
+def semantic_attributes(semantic: dict[str, Any], *extra_classes: str) -> str:
+    layout = semantic.get("layout") if isinstance(semantic.get("layout"), dict) else {}
+    role = str(semantic.get("role") or "paragraph")
+    classes = ["source-block", f"role-{role}"]
+    classes.extend(item for item in extra_classes if item)
+    alignment = str(layout.get("alignment") or "left")
+    spacing = str(layout.get("spacing_before") or "normal")
+    classes.extend((f"align-{alignment}", f"spacing-{spacing}"))
+    if layout.get("boxed"):
+        classes.append("detected-box")
+    if layout.get("highlighted"):
+        classes.append("detected-highlight")
+    styles: list[str] = []
+    if role in {"inset", "quote", "callout"}:
+        left = min(20.0, max(0.0, float(layout.get("indent_percent") or 0.0)))
+        right = min(20.0, max(0.0, float(layout.get("right_margin_percent") or 0.0)))
+        if left >= 1:
+            styles.append(f"margin-left:{left:.1f}%")
+        if right >= 1:
+            styles.append(f"margin-right:{right:.1f}%")
+    class_attribute = f' class="{" ".join(classes)}"'
+    style_attribute = f' style="{";".join(styles)}"' if styles else ""
+    return class_attribute + style_attribute
 
 
 def resolve_images(images_dir: Path) -> list[Path]:
@@ -230,6 +331,9 @@ def extract_assets(
                 for block_index, block in enumerate(blocks):
                     if not isinstance(block, dict) or block.get("label") not in VISUAL_LABELS:
                         continue
+                    source_html = str(block.get("html") or "")
+                    if block.get("label") == "Table" and "<table" in source_html.lower():
+                        continue
                     bounds = valid_bbox(block, source_rgb.width, source_rgb.height)
                     if bounds is None:
                         continue
@@ -260,6 +364,7 @@ def page_elements(
     image_stem: str | None,
     data: dict[str, Any],
     visual_by_page: dict[str, dict[int, VisualAsset]],
+    layout_by_page: dict[str, dict[int, dict[str, Any]]],
     *,
     page_index: int,
     printed_toc_pages: set[int],
@@ -271,6 +376,7 @@ def page_elements(
         page_result = (data.get(image_stem) or [{}])[0]
         blocks = page_result.get("blocks", [])
         assets = visual_by_page.get(image_stem, {})
+        semantics = layout_by_page.get(image_stem, {})
         if isinstance(blocks, list):
             marker = chapter_marker(blocks) if page_index not in printed_toc_pages else None
             marker_indexes = {marker[0], marker[1]} if marker is not None else set()
@@ -293,10 +399,13 @@ def page_elements(
                     continue
                 if block_index in marker_indexes:
                     continue
+                semantic = semantics.get(block_index, {})
+                role = str(semantic.get("role") or "")
                 asset = assets.get(block_index)
                 if asset is not None:
                     elements.append(
-                        f'<figure><img src="images/{html.escape(asset.filename)}" alt="{html.escape(asset.label)}"/></figure>'
+                        f'<figure class="source-visual role-{html.escape(role or "figure")}">'
+                        f'<img src="images/{html.escape(asset.filename)}" alt="{html.escape(asset.label)}"/></figure>'
                     )
                     continue
                 if not isinstance(block, dict) or block.get("skipped") or block.get("error"):
@@ -323,8 +432,42 @@ def page_elements(
                     elements.append(f'<p class="caption">{escaped}</p>')
                 elif label == "Footnote":
                     elements.append(f'<aside class="footnote">{escaped}</aside>')
+                elif role in {"running-matter", "table-contained", "visual-contained"}:
+                    continue
+                elif role == "caption":
+                    elements.append(f'<p class="caption">{escaped}</p>')
+                elif role == "list":
+                    structured = sanitize_source_html(str(block.get("html") or ""))
+                    if structured.startswith(("<ul", "<ol")):
+                        elements.append(f'<div{semantic_attributes(semantic, "source-list")}>{structured}</div>')
+                    else:
+                        elements.append(
+                            f'<ul{semantic_attributes(semantic, "source-list")}><li>{escaped}</li></ul>'
+                        )
+                elif role == "table":
+                    structured = sanitize_source_html(str(block.get("html") or ""))
+                    if "<table" in structured:
+                        elements.append(
+                            f'<div{semantic_attributes(semantic, "source-table")}>'
+                            f'{structured}</div>'
+                        )
+                    else:
+                        elements.append(f'<p{semantic_attributes(semantic)}>{escaped}</p>')
+                elif role == "callout":
+                    inner = paragraph_inner(str(block.get("html") or ""), text)
+                    elements.append(
+                        f'<aside{semantic_attributes(semantic, "source-callout")}><p>{inner}</p></aside>'
+                    )
+                elif role == "quote":
+                    inner = paragraph_inner(str(block.get("html") or ""), text)
+                    elements.append(
+                        f'<blockquote{semantic_attributes(semantic, "source-quote")}><p>{inner}</p></blockquote>'
+                    )
                 else:
-                    elements.append(f"<p>{escaped}</p>")
+                    inner = paragraph_inner(str(block.get("html") or ""), text)
+                    elements.append(
+                        f'<p{semantic_attributes(semantic, "body-text")}>{inner}</p>'
+                    )
     return elements or fallback_paragraphs(fallback_page)
 
 
@@ -364,24 +507,30 @@ def navigation_list(entries: list[TocEntry]) -> str:
 
 def merge_page_elements(target: list[str], incoming: list[str]) -> None:
     """Join a paragraph split only because the source moved to the next page."""
-    if target and incoming and target[-1].startswith("<p>") and incoming[0].startswith("<p>"):
-        previous_text = html.unescape(re.sub(r"<[^>]+>", "", target[-1])).strip()
+    paragraph_pattern = re.compile(r"^<p(?P<attrs>[^>]*)>(?P<body>.*)</p>$", re.DOTALL)
+    previous_match = paragraph_pattern.match(target[-1]) if target else None
+    following_match = paragraph_pattern.match(incoming[0]) if incoming else None
+    if previous_match and following_match and "body-text" in previous_match.group("attrs") and "body-text" in following_match.group("attrs"):
+        previous_text = html.unescape(re.sub(r"<[^>]+>", "", previous_match.group("body"))).strip()
         if previous_text and not re.search(r'[.!?。！？…]["”’\)\]]?$', previous_text):
-            previous = target.pop()
-            following = incoming.pop(0)
-            following_text = html.unescape(re.sub(r"<[^>]+>", "", following)).strip()
+            target.pop()
+            incoming.pop(0)
+            previous_body = previous_match.group("body")
+            following_body = following_match.group("body")
+            following_text = html.unescape(re.sub(r"<[^>]+>", "", following_body)).strip()
             first_word = following_text.split(maxsplit=1)[0] if following_text else ""
             korean_continuation = (
                 bool(re.search(r"[가-힣]$", previous_text))
                 and len(first_word) == 1
                 and first_word in "고며은는이가을를에도와과의로서만부터까지처럼보다"
             )
-            if previous.endswith("-</p>"):
-                target.append(previous[:-5] + following[3:])
+            opening = f'<p{previous_match.group("attrs")}>'
+            if previous_body.endswith("-"):
+                target.append(opening + previous_body[:-1] + following_body + "</p>")
             elif korean_continuation:
-                target.append(previous[:-4] + following[3:])
+                target.append(opening + previous_body + following_body + "</p>")
             else:
-                target.append(previous[:-4] + " " + following[3:])
+                target.append(opening + previous_body + " " + following_body + "</p>")
     target.extend(incoming)
 
 
@@ -404,6 +553,7 @@ def build_epub(
     images_dir: Path | None = None,
     results_json: Path | None = None,
     assets_dir: Path | None = None,
+    layout_json: Path | None = None,
     status_file: Path | None = None,
 ) -> tuple[int, int, Path | None]:
     text = input_txt.read_text(encoding="utf-8", errors="replace")
@@ -418,6 +568,9 @@ def build_epub(
     visual_by_page: dict[str, dict[int, VisualAsset]] = {}
     visual_count = 0
     cover_path: Path | None = None
+    layout_document: dict[str, Any] = {"schema_version": 1, "pages": []}
+    layout_by_page: dict[str, dict[int, dict[str, Any]]] = {}
+    resolved_layout_json: Path | None = None
     if images_dir is not None:
         images = resolve_images(images_dir.resolve())
         if len(images) != len(pages):
@@ -428,6 +581,11 @@ def build_epub(
         missing = [image.stem for image in images if image.stem not in data]
         if missing:
             raise SystemExit(f"EPUB OCR 결과에 누락된 페이지가 있습니다: {', '.join(missing[:5])}")
+        report_status(status_file, "원본 여백·박스·들여쓰기를 구조화하고 있습니다.", 0.12)
+        layout_document = build_layout_document(images, data, title)
+        layout_by_page = page_layout_map(layout_document)
+        resolved_layout_json = (layout_json or output_epub.with_suffix(".layout.json")).resolve()
+        write_layout_json(layout_document, resolved_layout_json)
         cover_path, visual_by_page, visual_count = extract_assets(
             images,
             data,
@@ -452,6 +610,7 @@ def build_epub(
                 image_stem,
                 data,
                 visual_by_page,
+                layout_by_page,
                 page_index=page_index,
                 printed_toc_pages=printed_toc_pages,
                 chapter_titles=chapter_titles,
@@ -459,7 +618,8 @@ def build_epub(
             ),
         )
     content_docs = {"content.xhtml": xhtml_document(title, "\n".join(elements))}
-    content_items = ['<item id="content" href="content.xhtml" media-type="application/xhtml+xml"/>']
+    content_properties = ' properties="mathml"' if "<math" in content_docs["content.xhtml"] else ""
+    content_items = [f'<item id="content" href="content.xhtml" media-type="application/xhtml+xml"{content_properties}/>']
     spine_items = ['<itemref idref="content"/>']
 
     report_status(status_file, f"표지와 본문 이미지 {visual_count}개를 연속 본문에 병합하고 있습니다.", 0.82)
@@ -484,6 +644,11 @@ def build_epub(
         f'<item id="visual-{index:04d}" href="images/{html.escape(asset.filename)}" media-type="image/jpeg"/>'
         for index, asset in enumerate(all_visual_assets, start=1)
     )
+    layout_manifest = (
+        '<item id="source-layout" href="layout.json" media-type="application/json"/>'
+        if resolved_layout_json is not None
+        else ""
+    )
     package = f'''<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id" xml:lang="ko">
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -498,6 +663,7 @@ def build_epub(
   <item id="styles" href="styles.css" media-type="text/css"/>
   {cover_manifest}
   {visual_manifest}
+  {layout_manifest}
   {''.join(content_items)}
 </manifest>
 <spine>{cover_spine}{''.join(spine_items)}</spine>
@@ -508,11 +674,29 @@ def build_epub(
   <rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles>
 </container>
 '''
-    styles = '''body { font-family: -apple-system, sans-serif; line-height: 1.75; margin: 5%; }
+    styles = '''body { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; line-height: 1.75; margin: 5%; }
 h1 { font-size: 1.35em; margin: 0 0 2em; }
 h2 { font-size: 1.18em; margin: 1.6em 0 .8em; }
 .chapter-label { color: #666; font-size: .72em; letter-spacing: .08em; }
 p { margin: 0 0 1em; text-align: justify; }
+.body-text { text-indent: 1em; }
+.role-inset { text-indent: 0; padding-left: .85em; border-left: .16em solid #c7c7c7; }
+.align-center { text-align: center; }
+.align-right { text-align: right; }
+.spacing-medium { margin-top: 1.25em; }
+.spacing-large { margin-top: 2em; }
+.source-callout { display: block; margin-top: 1.4em; margin-bottom: 1.4em; padding: 1em 1.1em; background: #fff5c7; border: .08em solid #d9c875; border-radius: .4em; break-inside: avoid; }
+.source-callout p { margin: 0; text-indent: 0; }
+.detected-highlight:not(.source-callout) { background: #fff5c7; }
+.source-quote { margin-top: 1.4em; margin-bottom: 1.4em; padding: .2em 0 .2em 1em; border-left: .22em solid #888; color: #333; }
+.source-quote p { margin: 0; text-indent: 0; }
+.source-list { margin-top: .8em; margin-bottom: 1.2em; }
+.source-list ul, .source-list ol { margin: 0; padding-left: 1.5em; }
+.source-list li { margin: .35em 0; }
+.source-table { width: 100%; overflow-x: auto; margin: 1.4em 0; break-inside: avoid; }
+.source-table table { width: 100%; border-collapse: collapse; font-size: .9em; }
+.source-table th, .source-table td { border: .06em solid #777; padding: .42em; vertical-align: top; }
+.source-table th { background: #f0f0f0; font-weight: 700; }
 figure { margin: 1.5em auto; text-align: center; break-inside: avoid; }
 figure img { display: block; width: auto; max-width: 100%; max-height: 90vh; margin: 0 auto; }
 .caption { color: #555; font-size: .92em; text-align: center; }
@@ -533,6 +717,8 @@ nav ol { line-height: 1.8; }
             archive.writestr("EPUB/cover.xhtml", cover_document, compress_type=zipfile.ZIP_DEFLATED)
             archive.write(cover_path, "EPUB/images/cover.jpg", compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr("EPUB/content.xhtml", content_docs["content.xhtml"], compress_type=zipfile.ZIP_DEFLATED)
+        if resolved_layout_json is not None:
+            archive.write(resolved_layout_json, "EPUB/layout.json", compress_type=zipfile.ZIP_DEFLATED)
         for asset in all_visual_assets:
             archive.write(asset.path, f"EPUB/images/{asset.filename}", compress_type=zipfile.ZIP_DEFLATED)
 
@@ -546,6 +732,10 @@ nav ol { line-height: 1.8; }
         if cover_path is not None and {"EPUB/cover.xhtml", "EPUB/images/cover.jpg"} - names:
             raise SystemExit("EPUB 표지 검증에 실패했습니다.")
         for document in content_docs.values():
+            try:
+                ElementTree.fromstring(document)
+            except ElementTree.ParseError as error:
+                raise SystemExit(f"EPUB XHTML 구조 검증에 실패했습니다: {error}") from error
             for source in re.findall(r'<img src="([^"]+)"', document):
                 if f"EPUB/{source}" not in names:
                     raise SystemExit(f"EPUB 본문 이미지가 누락됐습니다: {source}")
@@ -553,6 +743,8 @@ nav ol { line-height: 1.8; }
                 raise SystemExit("EPUB 본문에 페이지 범위 제목이 남아 있습니다.")
             if "epub:type=\"pagebreak\"" in document:
                 raise SystemExit("EPUB 본문에 페이지 번호 표시가 남아 있습니다.")
+        if resolved_layout_json is not None and "EPUB/layout.json" not in names:
+            raise SystemExit("EPUB 레이아웃 JSON이 누락됐습니다.")
     report_status(status_file, f"표지와 본문 이미지 {visual_count}개가 포함된 연속 EPUB을 완성했습니다.", 1.0)
     return len(pages), visual_count, cover_path
 
@@ -566,6 +758,7 @@ def main() -> None:
         images_dir=args.images_dir,
         results_json=args.results_json.resolve() if args.results_json else None,
         assets_dir=args.assets_dir,
+        layout_json=args.layout_json,
         status_file=args.status_file,
     )
     print(f"output={args.output_epub.resolve()}")
@@ -573,6 +766,8 @@ def main() -> None:
     print(f"visual_images={visuals}")
     if cover is not None:
         print(f"cover={cover}")
+    if args.layout_json is not None:
+        print(f"layout_json={args.layout_json.resolve()}")
 
 
 if __name__ == "__main__":

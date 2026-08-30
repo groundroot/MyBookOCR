@@ -57,6 +57,7 @@ for file in \
   install_dashboard_agent.py \
   capture_millie_pages_stable.py \
   text_to_markdown.py \
+  epub_layout.py \
   text_to_epub.py \
   install_surya_macos.sh \
   make_searchable_pdf.py \
@@ -85,6 +86,7 @@ done
   "$INSTALL_DIR/install_dashboard_agent.py" \
   "$INSTALL_DIR/capture_millie_pages_stable.py" \
   "$INSTALL_DIR/text_to_markdown.py" \
+  "$INSTALL_DIR/epub_layout.py" \
   "$INSTALL_DIR/text_to_epub.py" \
   "$INSTALL_DIR/install_surya_macos.sh" \
   "$INSTALL_DIR/make_searchable_pdf.py" \
