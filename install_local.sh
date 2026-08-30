@@ -108,9 +108,29 @@ install_dashboard() {
   local agent_domain="gui/$(/usr/bin/id -u)"
   if /bin/launchctl print "$agent_domain/$DASHBOARD_LABEL" >/dev/null 2>&1; then
     /bin/launchctl bootout "$agent_domain/$DASHBOARD_LABEL" >/dev/null 2>&1 || true
+    # launchd can briefly retain the old service after bootout and return EIO
+    # when the replacement is bootstrapped immediately.
+    for attempt in {1..20}; do
+      if ! /bin/launchctl print "$agent_domain/$DASHBOARD_LABEL" >/dev/null 2>&1; then
+        break
+      fi
+      /bin/sleep 0.1
+    done
   fi
-  /bin/launchctl bootstrap "$agent_domain" "$DASHBOARD_PLIST"
-  for attempt in {1..20}; do
+  local bootstrap_succeeded=0
+  for attempt in {1..10}; do
+    if /bin/launchctl bootstrap "$agent_domain" "$DASHBOARD_PLIST" >/dev/null 2>&1; then
+      bootstrap_succeeded=1
+      break
+    fi
+    /bin/sleep 0.2
+  done
+  if [[ "$bootstrap_succeeded" != "1" ]]; then
+    printf '%s\n' '대시보드 LaunchAgent를 등록하지 못했습니다.' >&2
+    return 1
+  fi
+  # A cold Homebrew Python launch can take several seconds on some Macs.
+  for attempt in {1..100}; do
     if /usr/bin/curl -fsS --max-time 0.4 http://127.0.0.1:8765/health >/dev/null 2>&1; then
       return 0
     fi
